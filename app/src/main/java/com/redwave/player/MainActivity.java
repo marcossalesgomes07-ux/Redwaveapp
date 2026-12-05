@@ -3,7 +3,7 @@ package com.redwave.player;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -19,10 +19,12 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 import android.view.KeyEvent;
 import android.view.View;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -33,10 +35,17 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class MainActivity extends AppCompatActivity {
+
+    private static final int REQ_PERMS = 101;
+    private static final long WAKELOCK_MAX_MS = 6L * 60 * 60 * 1000; // renovado a cada atualizacao
 
     private WebView webView;
     private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
     private MediaSessionCompat mediaSession;
     private PowerManager.WakeLock wakeLock;
     private ValueCallback<Uri[]> filePathCallback;
@@ -62,24 +71,21 @@ public class MainActivity extends AppCompatActivity {
                 filePathCallback = null;
             });
 
+    /**
+     * Pausa so quando o AUDIO some: fone P2/USB desplugado, ou um dispositivo
+     * Bluetooth de AUDIO desconectado (relogio, teclado etc. nao pausam mais).
+     */
     private final BroadcastReceiver headsetReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
+            if (action == null) return;
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(action)) {
                 triggerWebPause();
             } else if (Intent.ACTION_HEADSET_PLUG.equals(action)) {
-                int state = intent.getIntExtra("state", -1);
-                if (state == 0) {
-                    triggerWebPause();
-                }
+                if (intent.getIntExtra("state", -1) == 0) triggerWebPause();
             } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
-                triggerWebPause();
-            } else if (BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
-                int state = intent.getIntExtra(BluetoothAdapter.EXTRA_CONNECTION_STATE, -1);
-                if (state == BluetoothAdapter.STATE_DISCONNECTED) {
-                    triggerWebPause();
-                }
+                if (isBluetoothAudioDevice(intent)) triggerWebPause();
             }
         }
     };
@@ -102,7 +108,16 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 
-    @SuppressLint("SetJavaScriptEnabled")
+    /** Ponte JS -> Android: o player informa o estado REAL (tocando/pausado, faixa, posicao). */
+    public class Bridge {
+        @JavascriptInterface
+        public void setPlaybackInfo(boolean isPlaying, String title, String artist,
+                                    long positionMs, long durationMs, float speed) {
+            runOnUiThread(() -> updatePlaybackState(isPlaying, title, artist, positionMs, durationMs, speed));
+        }
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -112,7 +127,7 @@ public class MainActivity extends AppCompatActivity {
         webView = new WebView(this) {
             @Override
             protected void onWindowVisibilityChanged(int visibility) {
-                // Impede o WebView de pausar o JavaScript/Áudio quando a tela apaga
+                // Impede o WebView de pausar o JavaScript/Audio quando a tela apaga
                 if (visibility != View.GONE) {
                     super.onWindowVisibilityChanged(View.VISIBLE);
                 }
@@ -130,6 +145,7 @@ public class MainActivity extends AppCompatActivity {
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
 
         webView.setBackgroundColor(Color.parseColor("#08080A"));
+        webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
         webView.setWebViewClient(new WebViewClient());
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -151,7 +167,7 @@ public class MainActivity extends AppCompatActivity {
         setupAudioAndMediaSession();
         registerHardwareReceivers();
         startBackgroundAudioService();
-        requestStoragePermissions();
+        requestRuntimePermissions();
 
         webView.loadUrl("file:///android_asset/index.html");
     }
@@ -159,7 +175,7 @@ public class MainActivity extends AppCompatActivity {
     private void setupAudioAndMediaSession() {
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioFocusRequest focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setOnAudioFocusChangeListener(focusChange -> {
                         if (focusChange == AudioManager.AUDIOFOCUS_LOSS
                                 || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
@@ -178,15 +194,8 @@ public class MainActivity extends AppCompatActivity {
         mediaSession.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS
                 | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS);
 
-        PlaybackStateCompat state = new PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_PLAY
-                        | PlaybackStateCompat.ACTION_PAUSE
-                        | PlaybackStateCompat.ACTION_PLAY_PAUSE
-                        | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
-                        | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS)
-                .setState(PlaybackStateCompat.STATE_PLAYING, 0, 1.0f)
-                .build();
-        mediaSession.setPlaybackState(state);
+        // Estado inicial: pausado (o JS atualiza assim que a musica toca)
+        mediaSession.setPlaybackState(buildState(false, 0, 1f));
 
         mediaSession.setCallback(new MediaSessionCompat.Callback() {
             @Override
@@ -235,11 +244,60 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         mediaSession.setActive(true);
+        AudioKeepAliveService.sessionToken = mediaSession.getSessionToken();
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RedWave::AudioWakeLock");
-        if (!wakeLock.isHeld()) {
-            wakeLock.acquire();
+        wakeLock.setReferenceCounted(false);
+        // O wake lock so e segurado enquanto a musica TOCA (ver updatePlaybackState).
+    }
+
+    private PlaybackStateCompat buildState(boolean playing, long positionMs, float speed) {
+        return new PlaybackStateCompat.Builder()
+                .setActions(PlaybackStateCompat.ACTION_PLAY
+                        | PlaybackStateCompat.ACTION_PAUSE
+                        | PlaybackStateCompat.ACTION_PLAY_PAUSE
+                        | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+                        | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS)
+                .setState(playing ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
+                        Math.max(0, positionMs), playing ? speed : 0f)
+                .build();
+    }
+
+    private void updatePlaybackState(boolean playing, String title, String artist,
+                                     long positionMs, long durationMs, float speed) {
+        if (mediaSession == null) return;
+        mediaSession.setPlaybackState(buildState(playing, positionMs, speed <= 0 ? 1f : speed));
+        mediaSession.setMetadata(new MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs > 0 ? durationMs : -1)
+                .build());
+
+        if (wakeLock != null) {
+            if (playing) {
+                wakeLock.acquire(WAKELOCK_MAX_MS);
+            } else if (wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        }
+        AudioKeepAliveService.update(this, title, artist, playing);
+    }
+
+    private boolean isBluetoothAudioDevice(Intent intent) {
+        try {
+            BluetoothDevice d;
+            if (Build.VERSION.SDK_INT >= 33) {
+                d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+            } else {
+                d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            }
+            if (d == null) return false;
+            BluetoothClass c = d.getBluetoothClass();
+            return c != null && c.getMajorDeviceClass() == BluetoothClass.Device.Major.AUDIO_VIDEO;
+        } catch (SecurityException e) {
+            // Sem permissao BLUETOOTH_CONNECT: AudioDeviceCallback e BECOMING_NOISY cobrem o caso.
+            return false;
         }
     }
 
@@ -249,7 +307,6 @@ public class MainActivity extends AppCompatActivity {
         filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
         filter.addAction(Intent.ACTION_HEADSET_PLUG);
         filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
-        filter.addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED);
         registerReceiver(headsetReceiver, filter);
         receiversRegistered = true;
     }
@@ -263,16 +320,33 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void requestStoragePermissions() {
+    private void requestRuntimePermissions() {
+        List<String> need = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{
-                        Manifest.permission.READ_MEDIA_AUDIO,
-                        Manifest.permission.READ_MEDIA_VIDEO,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                }, 101);
-            }
+            addIfMissing(need, Manifest.permission.POST_NOTIFICATIONS);
+            addIfMissing(need, Manifest.permission.READ_MEDIA_AUDIO);
+            addIfMissing(need, Manifest.permission.READ_MEDIA_VIDEO);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            addIfMissing(need, Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), REQ_PERMS);
+        }
+    }
+
+    private void addIfMissing(List<String> list, String perm) {
+        if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+            list.add(perm);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMS) {
+            // Reposta a notificacao do servico agora que a permissao pode ter sido concedida.
+            startBackgroundAudioService();
         }
     }
 
@@ -306,12 +380,17 @@ public class MainActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioManager != null) {
             audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioManager != null && focusRequest != null) {
+            audioManager.abandonAudioFocusRequest(focusRequest);
+        }
         if (mediaSession != null) {
+            AudioKeepAliveService.sessionToken = null;
             mediaSession.release();
         }
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
+        stopService(new Intent(this, AudioKeepAliveService.class));
         super.onDestroy();
     }
 }
