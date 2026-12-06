@@ -10,7 +10,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
@@ -19,6 +26,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.util.Base64;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
@@ -26,6 +34,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -35,8 +45,12 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -50,6 +64,11 @@ public class MainActivity extends AppCompatActivity {
     private PowerManager.WakeLock wakeLock;
     private ValueCallback<Uri[]> filePathCallback;
     private boolean receiversRegistered = false;
+    private Bitmap coverBitmap;   // capa da musica atual (ou null)
+    private Bitmap defaultArt;    // capa padrao RedWave
+    private String lastTitle = "RedWave";
+    private String lastArtist = "RedWave";
+    private long lastDurationMs = 0;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -115,6 +134,35 @@ public class MainActivity extends AppCompatActivity {
                                     long positionMs, long durationMs, float speed) {
             runOnUiThread(() -> updatePlaybackState(isPlaying, title, artist, positionMs, durationMs, speed));
         }
+
+        /** Capa da musica (data:image/...;base64,...) ou vazio para usar a capa padrao do RedWave. */
+        @JavascriptInterface
+        public void setCover(String dataUrl) {
+            Bitmap bm = null;
+            try {
+                if (dataUrl != null) {
+                    int comma = dataUrl.indexOf(',');
+                    if (dataUrl.startsWith("data:image") && comma > 0) {
+                        byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                        BitmapFactory.Options o = new BitmapFactory.Options();
+                        o.inJustDecodeBounds = true;
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+                        int sample = 1;
+                        while (o.outWidth / sample > 600 || o.outHeight / sample > 600) sample *= 2;
+                        o = new BitmapFactory.Options();
+                        o.inSampleSize = sample;
+                        bm = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+                    }
+                }
+            } catch (Throwable ignored) {
+                bm = null;
+            }
+            final Bitmap result = bm;
+            runOnUiThread(() -> {
+                coverBitmap = result;
+                applyMetadata();
+            });
+        }
     }
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
@@ -146,7 +194,26 @@ public class MainActivity extends AppCompatActivity {
 
         webView.setBackgroundColor(Color.parseColor("#08080A"));
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            // Serve o processador de audio (AudioWorklet) por um endereco https "virtual",
+            // porque o WebView bloqueia carregar worklet direto de file://.
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri u = request.getUrl();
+                if ("https".equals(u.getScheme()) && "redwave.local".equals(u.getHost())
+                        && "/hpss-worklet.js".equals(u.getPath())) {
+                    try {
+                        InputStream is = getAssets().open("hpss-worklet.js");
+                        Map<String, String> headers = new HashMap<>();
+                        headers.put("Access-Control-Allow-Origin", "*");
+                        return new WebResourceResponse("application/javascript", "UTF-8", 200, "OK", headers, is);
+                    } catch (IOException e) {
+                        return null;
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
@@ -268,11 +335,10 @@ public class MainActivity extends AppCompatActivity {
                                      long positionMs, long durationMs, float speed) {
         if (mediaSession == null) return;
         mediaSession.setPlaybackState(buildState(playing, positionMs, speed <= 0 ? 1f : speed));
-        mediaSession.setMetadata(new MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs > 0 ? durationMs : -1)
-                .build());
+        lastTitle = title;
+        lastArtist = artist;
+        lastDurationMs = durationMs;
+        applyMetadata();
 
         if (wakeLock != null) {
             if (playing) {
@@ -282,6 +348,49 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         AudioKeepAliveService.update(this, title, artist, playing);
+    }
+
+    private Bitmap currentArt() {
+        if (coverBitmap != null) return coverBitmap;
+        if (defaultArt == null) defaultArt = buildDefaultArt();
+        return defaultArt;
+    }
+
+    /** Capa padrao: degrade vermelho do RedWave com as ondas brancas. */
+    private Bitmap buildDefaultArt() {
+        int s = 512;
+        Bitmap bm = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bm);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setShader(new LinearGradient(0, 0, s, s, Color.parseColor("#D90416"),
+                Color.parseColor("#2C0408"), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, s, s, p);
+        p.setShader(null);
+        p.setColor(Color.WHITE);
+        p.setAlpha(235);
+        float[] h = {0.22f, 0.42f, 0.66f, 0.42f, 0.22f};
+        float bw = s * 0.07f, gap = s * 0.065f;
+        float x = (s - (5 * bw + 4 * gap)) / 2f;
+        for (float hh : h) {
+            float bh = s * hh;
+            c.drawRoundRect(new RectF(x, (s - bh) / 2f, x + bw, (s + bh) / 2f), bw / 2f, bw / 2f, p);
+            x += bw + gap;
+        }
+        return bm;
+    }
+
+    private void applyMetadata() {
+        if (mediaSession == null) return;
+        Bitmap art = currentArt();
+        mediaSession.setMetadata(new MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, lastTitle)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, lastArtist)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "RedWave")
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, art)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, lastDurationMs > 0 ? lastDurationMs : -1)
+                .build());
+        AudioKeepAliveService.art = art;
     }
 
     private boolean isBluetoothAudioDevice(Intent intent) {
@@ -386,6 +495,7 @@ public class MainActivity extends AppCompatActivity {
         if (mediaSession != null) {
             AudioKeepAliveService.sessionToken = null;
             mediaSession.release();
+            AudioKeepAliveService.art = null;
         }
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();

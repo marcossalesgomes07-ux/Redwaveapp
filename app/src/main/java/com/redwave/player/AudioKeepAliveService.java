@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.IBinder;
 import android.support.v4.media.session.MediaSessionCompat;
@@ -19,6 +20,7 @@ public class AudioKeepAliveService extends Service {
 
     /** Preenchidos pela MainActivity. */
     public static MediaSessionCompat.Token sessionToken;
+    public static Bitmap art;
     private static boolean running = false;
     private static String lastTitle = "RedWave";
     private static String lastText = "Pronto para tocar";
@@ -60,12 +62,16 @@ public class AudioKeepAliveService extends Service {
         NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CHANNEL_ID)
                 .setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(playing ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause)
+                .setSmallIcon(R.drawable.ic_stat_redwave)
+                .setColor(0xFFE50914)
+                .setColorized(true)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+
+        if (art != null) b.setLargeIcon(art);
 
         if (sessionToken != null) {
             b.setStyle(new androidx.media.app.NotificationCompat.MediaStyle()
