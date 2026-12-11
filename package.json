@@ -2,10 +2,11 @@
   "name": "redwave-player",
   "version": "1.0.0",
   "description": "RedWave Player Desktop",
+  "author": "Marcos Sales Gomes",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "dist:win": "electron-builder --win nsis" --publish never"
+    "dist:win": "electron-builder --win nsis --publish never"
   },
   "build": {
     "appId": "com.redwave.player",
