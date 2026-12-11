@@ -21,6 +21,7 @@ public class AudioKeepAliveService extends Service {
     /** Preenchidos pela MainActivity. */
     public static MediaSessionCompat.Token sessionToken;
     public static Bitmap art;
+    public static MediaSessionCompat session;
     private static boolean running = false;
     private static String lastTitle = "RedWave";
     private static String lastText = "Pronto para tocar";
@@ -91,9 +92,20 @@ public class AudioKeepAliveService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // App fechado pelo "recentes": nao deixa notificacao orfa.
+        // App fechado pelos "recentes": para tudo de verdade (audio, notificacao e processo),
+        // para nao sobrar musica tocando sem controle.
+        try {
+            if (session != null) {
+                session.setActive(false);
+                session.release();
+            }
+            stopForeground(true);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_ID);
+        } catch (Throwable ignored) {
+        }
         stopSelf();
-        super.onTaskRemoved(rootIntent);
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     @Override

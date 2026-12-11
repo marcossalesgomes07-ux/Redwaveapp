@@ -5,7 +5,11 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -26,12 +30,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
@@ -69,6 +75,8 @@ public class MainActivity extends AppCompatActivity {
     private String lastTitle = "RedWave";
     private String lastArtist = "RedWave";
     private long lastDurationMs = 0;
+    private long lastToggleMs = 0;
+    private ShareServer shareServer;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -135,6 +143,51 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> updatePlaybackState(isPlaying, title, artist, positionMs, durationMs, speed));
         }
 
+        // ---- Compartilhar musicas com o PC pelo Wi-Fi ----
+        @JavascriptInterface
+        public void shareStart() {
+            shareServer.reset();
+        }
+
+        @JavascriptInterface
+        public void shareBegin(String fileName) {
+            try {
+                shareServer.begin(fileName);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void shareChunk(String b64) {
+            try {
+                shareServer.chunk(b64);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void shareEnd() {
+            shareServer.end();
+        }
+
+        @JavascriptInterface
+        public String shareServe() {
+            return shareServer.serve();
+        }
+
+        @JavascriptInterface
+        public void shareStop() {
+            shareServer.stop();
+        }
+
+        @JavascriptInterface
+        public void copyText(String text) {
+            runOnUiThread(() -> {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("RedWave", text));
+            });
+        }
+
         /** Capa da musica (data:image/...;base64,...) ou vazio para usar a capa padrao do RedWave. */
         @JavascriptInterface
         public void setCover(String dataUrl) {
@@ -182,6 +235,9 @@ public class MainActivity extends AppCompatActivity {
             }
         };
         setContentView(webView);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
 
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -231,6 +287,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        shareServer = new ShareServer(this);
         setupAudioAndMediaSession();
         registerHardwareReceivers();
         startBackgroundAudioService();
@@ -290,7 +347,11 @@ public class MainActivity extends AppCompatActivity {
                 KeyEvent ke = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
                 if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN) {
                     int code = ke.getKeyCode();
+                    if (ke.getRepeatCount() > 0) return true;
                     if (code == KeyEvent.KEYCODE_HEADSETHOOK || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                        long now = SystemClock.uptimeMillis();
+                        if (now - lastToggleMs < 350) return true; // fone que manda o botao duas vezes
+                        lastToggleMs = now;
                         sendMediaCommand("toggle");
                         return true;
                     } else if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
@@ -310,8 +371,13 @@ public class MainActivity extends AppCompatActivity {
                 return super.onMediaButtonEvent(mediaButtonEvent);
             }
         });
+        Intent mbi = new Intent(Intent.ACTION_MEDIA_BUTTON);
+        mbi.setComponent(new ComponentName(this, MediaButtonBroadcastReceiver.class));
+        mediaSession.setMediaButtonReceiver(PendingIntent.getBroadcast(this, 0, mbi,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0));
         mediaSession.setActive(true);
         AudioKeepAliveService.sessionToken = mediaSession.getSessionToken();
+        AudioKeepAliveService.session = mediaSession;
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RedWave::AudioWakeLock");
@@ -470,6 +536,8 @@ public class MainActivity extends AppCompatActivity {
     private void sendMediaCommand(String cmd) {
         runOnUiThread(() -> {
             if (webView != null) {
+                webView.onResume();
+                webView.resumeTimers();
                 webView.evaluateJavascript("if(window.onNativeMediaCommand)window.onNativeMediaCommand('" + cmd + "');", null);
             }
         });
@@ -492,8 +560,22 @@ public class MainActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioManager != null && focusRequest != null) {
             audioManager.abandonAudioFocusRequest(focusRequest);
         }
+        if (shareServer != null) shareServer.stop();
+        if (webView != null) {
+            try {
+                webView.evaluateJavascript("try{document.querySelectorAll('audio,video').forEach(function(m){m.pause()})}catch(e){}", null);
+                webView.loadUrl("about:blank");
+                ViewGroup parent = (ViewGroup) webView.getParent();
+                if (parent != null) parent.removeView(webView);
+                webView.removeAllViews();
+                webView.destroy();
+            } catch (Throwable ignored) {
+            }
+            webView = null;
+        }
         if (mediaSession != null) {
             AudioKeepAliveService.sessionToken = null;
+            AudioKeepAliveService.session = null;
             mediaSession.release();
             AudioKeepAliveService.art = null;
         }
